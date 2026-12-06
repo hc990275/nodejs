@@ -2,6 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const { tmpdir } = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { Readable } = require('node:stream');
@@ -14,7 +15,7 @@ const http = require('node:http');
 const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 const nativeBinary = fs.readFileSync('/bin/true');
 function setup(t, extra = {}) {
-    const root = fs.mkdtempSync('/tmp/opencode/komari-test-');
+    const root = fs.mkdtempSync(path.join(tmpdir(), 'kata-komari-test-'));
     const directory = path.join(root, 'private');
     const runner = createProbeManager({ directory, killGraceMs: 80 });
     const manager = createKomariManager({ directory, runner, ...extra });
@@ -169,6 +170,57 @@ test('Komari autostart failure is reported without throwing or repeated attempts
     fs.writeFileSync(path.join(directory, 'komari-private.json'), '{bad');
     const other = createKomariManager({ directory, runner });
     assert.doesNotThrow(() => other.autoStart());
+});
+
+async function waitFor(predicate) {
+    const deadline = Date.now() + 4000;
+    while (!predicate() && Date.now() < deadline) await new Promise(r => setTimeout(r, 10));
+    assert.ok(predicate());
+}
+
+test('Komari retries unexpected exits with a finite budget; explicit start resets breaker', async t => {
+    const { manager, runner } = setup(t, { retryDelaysMs: [20, 40], stableRunMs: 60000 });
+    await upload(manager); manager.save({ ...profile, autoStart: true }); manager.autoStart();
+    await waitFor(() => manager.status().restartExhausted);
+    assert.equal(manager.status().restartAttempts, 2);
+    assert.equal(manager.status().autostartError, 'RESTART_LIMIT');
+    const id = runner.status().run.id;
+    await new Promise(r => setTimeout(r, 100));
+    assert.equal(runner.status().run.id, id);
+    manager.start(manager.status().revision);
+    assert.equal(manager.status().restartExhausted, false);
+    assert.equal(manager.status().restartAttempts, 0);
+    runner.stop();
+});
+
+test('Komari stop during backoff cancels restart, as do save, command start and shutdown', async t => {
+    const { manager, runner } = setup(t, { retryDelaysMs: [250] });
+    await upload(manager); manager.save({ ...profile, autoStart: true });
+    for (const action of ['stop', 'save', 'command', 'shutdown']) {
+        manager.start(manager.status().revision);
+        await waitFor(() => manager.status().nextRestartAt !== null);
+        const id = runner.status().run.id;
+        if (action === 'stop') runner.stop();
+        if (action === 'save') manager.save({ ...profile, autoStart: false });
+        if (action === 'command') {
+            const c = runner.save('exec sleep 20', 0); runner.run(c.revision);
+            runner.stop(); await idle(runner);
+        }
+        if (action === 'shutdown') runner.shutdown();
+        assert.equal(manager.status().nextRestartAt, null);
+        await new Promise(r => setTimeout(r, 300));
+        if (action !== 'command') assert.equal(runner.status().run.id, id);
+        assert.equal(runner.status().running, false);
+        if (action === 'save') manager.save({ ...profile, autoStart: true });
+    }
+});
+
+test('Komari disabled autostart never retries a manual start', async t => {
+    const { manager, runner } = setup(t, { retryDelaysMs: [20] });
+    await upload(manager); manager.save(profile); manager.start(manager.status().revision);
+    await idle(runner);
+    assert.equal(manager.status().nextRestartAt, null);
+    assert.equal(manager.status().restartAttempts, 0);
 });
 
 test('Komari upload route checks Session, HTTPS Origin, password and content type before streaming', async () => {

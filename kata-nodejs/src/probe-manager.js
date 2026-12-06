@@ -16,11 +16,15 @@ class ProbeError extends Error {
     }
 }
 
-function createProbeManager({ directory, killGraceMs = 2000 } = {}) {
+function createProbeManager({ directory, killGraceMs = 2000, outputWindowMs = 10000 } = {}) {
     const configPath = path.join(directory, 'command.json');
     let active = null;
     let lastRun = null;
     let closed = false;
+    const listeners = new Set();
+    function notify(event) {
+        for (const listener of listeners) listener(event);
+    }
 
     function prepareDirectory() {
         fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -68,6 +72,7 @@ function createProbeManager({ directory, killGraceMs = 2000 } = {}) {
         run.child.stderr.destroy();
         lastRun = { ...run.public, state, finishedAt: new Date().toISOString() };
         active = null;
+        notify({ type: 'finished', run: { ...lastRun } });
     }
 
     function sendSignal(run, signal) {
@@ -151,7 +156,7 @@ function createProbeManager({ directory, killGraceMs = 2000 } = {}) {
 
     function startProcess(executable, args, env, input, timeoutSeconds, kind) {
         const child = spawn(executable, args, { cwd: directory, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
-        const run = { child, reason: null, public: {
+        const run = { child, reason: null, windowStartedAt: Date.now(), windowBytes: 0, public: {
             kind,
             id: crypto.randomBytes(12).toString('hex'), state: 'running',
             startedAt: new Date().toISOString(), finishedAt: null,
@@ -160,8 +165,14 @@ function createProbeManager({ directory, killGraceMs = 2000 } = {}) {
         active = run;
         const consume = chunk => {
             // Raw command output may echo credentials, so never retain or expose it.
-            run.public.outputBytes += chunk.length;
-            if (run.public.outputBytes > MAX_OUTPUT_BYTES) stopRun('output_limit');
+            run.public.outputBytes = Math.min(Number.MAX_SAFE_INTEGER, run.public.outputBytes + chunk.length);
+            // Commands retain their cumulative limit. A long-lived agent is limited
+            // per window instead: ordinary logs must not kill it after several days.
+            if (Date.now() - run.windowStartedAt >= outputWindowMs) {
+                run.windowStartedAt = Date.now(); run.windowBytes = 0;
+            }
+            run.windowBytes += chunk.length;
+            if ((kind === 'komari' ? run.windowBytes : run.public.outputBytes) > MAX_OUTPUT_BYTES) stopRun('output_limit');
         };
         child.stdout.on('data', consume);
         child.stderr.on('data', consume);
@@ -185,11 +196,13 @@ function createProbeManager({ directory, killGraceMs = 2000 } = {}) {
         }
         // Credentials stay out of OS process arguments and the application's log.
         child.stdin.end(input);
+        notify({ type: 'started', kind });
         return status();
     }
 
     return {
         status, save, run,
+        onLifecycle(listener) { listeners.add(listener); return () => listeners.delete(listener); },
         runExecutable(executable, args) {
             if (closed) throw new ProbeError('SHUTTING_DOWN', 503);
             if (active) throw new ProbeError('ALREADY_RUNNING', 409);
@@ -198,8 +211,8 @@ function createProbeManager({ directory, killGraceMs = 2000 } = {}) {
             return startProcess(executable, args, { PATH: '/usr/local/bin:/usr/bin:/bin',
                 HOME: directory, TMPDIR: directory, LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8' }, '', 0, 'komari');
         },
-        stop() { stopRun('stopped'); return status(); },
-        shutdown() { closed = true; stopRun('stopped'); },
+        stop() { notify({ type: 'stop' }); stopRun('stopped'); return status(); },
+        shutdown() { closed = true; notify({ type: 'shutdown' }); stopRun('stopped'); },
         // The exit hook is synchronous and never targets a saved/reused PID.
         forceCleanup() { if (active) sendSignal(active, 'SIGKILL'); }
     };

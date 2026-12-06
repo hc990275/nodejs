@@ -24,11 +24,57 @@ function validateElf(header, arch) {
     return expected.label;
 }
 
-function createKomariManager({ directory, runner, arch = process.arch, platform = process.platform }) {
+function createKomariManager({ directory, runner, arch = process.arch, platform = process.platform,
+    retryDelaysMs = [5000, 15000, 30000, 60000, 300000], stableRunMs = 600000 }) {
     const manifest = path.join(directory, 'komari-private.json');
     let uploading = false;
     let autostartAttempted = false;
     let autostartError = null;
+    let retryTimer = null;
+    let nextRestartAt = null;
+    let restartAttempts = 0;
+    let restartExhausted = false;
+    let armedRevision = null;
+    let closed = false;
+
+    function cancelRestart() {
+        clearTimeout(retryTimer); retryTimer = null; nextRestartAt = null; armedRevision = null;
+    }
+    function scheduleRestart() {
+        if (closed || !armedRevision || retryTimer) return;
+        if (restartAttempts >= retryDelaysMs.length) {
+            restartExhausted = true; autostartError = 'RESTART_LIMIT'; return;
+        }
+        const revision = armedRevision;
+        const delay = retryDelaysMs[restartAttempts];
+        nextRestartAt = new Date(Date.now() + delay).toISOString();
+        retryTimer = setTimeout(() => {
+            retryTimer = null; nextRestartAt = null;
+            try {
+                const data = read();
+                if (closed || data.autoStart !== true || data.revision !== revision || runner.status().running) {
+                    cancelRestart(); return;
+                }
+                restartAttempts++;
+                start(revision, true);
+            } catch (error) {
+                autostartError = error instanceof ProbeError ? error.code : 'AUTOSTART_FAILED';
+                // Configuration/integrity failures require operator action, not retries.
+                cancelRestart();
+            }
+        }, delay);
+        retryTimer.unref();
+    }
+    runner.onLifecycle(event => {
+        if (event.type === 'shutdown') closed = true;
+        if (['stop', 'shutdown'].includes(event.type) || (event.type === 'started' && event.kind !== 'komari')) {
+            cancelRestart();
+        } else if (event.type === 'finished' && event.run.kind === 'komari' && armedRevision) {
+            if (event.run.state === 'stopped') { cancelRestart(); return; }
+            if (Date.parse(event.run.finishedAt) - Date.parse(event.run.startedAt) >= stableRunMs) restartAttempts = 0;
+            scheduleRestart();
+        }
+    });
 
     function prepare() {
         fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -88,12 +134,15 @@ function createKomariManager({ directory, runner, arch = process.arch, platform 
             binary: data.binary ? { file: data.binary.file, sha256: data.binary.sha256, size: data.binary.size,
                 arch: data.binary.arch, uploadedAt: data.binary.uploadedAt } : null,
             autostartError,
+            restartAttempts, nextRestartAt, restartExhausted,
             reportingStatus: 'unverified'
         };
     }
     function store(data) {
         data.revision = crypto.randomBytes(16).toString('hex');
         atomic(manifest, data);
+        cancelRestart();
+        restartAttempts = 0; restartExhausted = false;
         return publicStatus(data);
     }
     function save({ endpoint, token, autoStart, credentialType = 'token' }) {
@@ -173,7 +222,7 @@ function createKomariManager({ directory, runner, arch = process.arch, platform 
             uploading = false;
         }
     }
-    function start(revision) {
+    function start(revision, retry = false) {
         busy();
         const data = read();
         if (revision !== data.revision) throw new ProbeError('COMMAND_CHANGED', 409);
@@ -217,6 +266,9 @@ function createKomariManager({ directory, runner, arch = process.arch, platform 
         // Komari caches discovery credentials beside its executable, not beside --config.
         // A profile directory isolates the cache per endpoint/credential; 077 protects new files.
         runner.runExecutable('/bin/sh', ['-c', 'umask 077; exec "$1" --config "$2"', 'komari', executable, agentConfig]);
+        clearTimeout(retryTimer); retryTimer = null; nextRestartAt = null;
+        armedRevision = data.autoStart === true ? data.revision : null;
+        if (!retry) { restartAttempts = 0; restartExhausted = false; }
         return publicStatus(data);
     }
     function autoStart() {

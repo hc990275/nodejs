@@ -25,6 +25,7 @@ const { createProbeManager } = require('./src/probe-manager');
 const { createKomariManager } = require('./src/komari-manager');
 const { handleProbeRequest } = require('./src/probe-routes');
 const { createArgoSupervisor, effectiveToken } = require('./src/argo-supervisor');
+const { createProcessRestarter } = require('./src/process-restart');
 const { hashPassword, verifyPassword, safeUser, createRateLimiter, MAX_BODY_BYTES } = require('./src/security');
 // 现代订阅转换引擎（六格式）：从 liuyang 移植，零依赖，支持 ECH 规范处理
 const subConverter = require('./src/sub_converter');
@@ -38,8 +39,8 @@ const DATA_DIR = path.join(BASE_DIR, 'data');
 const ENV_FILE = path.join(BASE_DIR, '.env');
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
 const USERS_FILE = path.join(DATA_DIR, 'users.json');
-const probeManager = createProbeManager({ directory: path.join(DATA_DIR, 'probe-private') });
-const komariManager = createKomariManager({ directory: path.join(DATA_DIR, 'probe-private'), runner: probeManager });
+let probeManager = createProbeManager({ directory: path.join(DATA_DIR, 'probe-private') });
+let komariManager = createKomariManager({ directory: path.join(DATA_DIR, 'probe-private'), runner: probeManager });
 
 if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -220,17 +221,20 @@ async function launchArgo(token, stillWanted) {
     });
 }
 
-const argoSupervisor = createArgoSupervisor({
-    launch: launchArgo,
-    onState(state) {
-        if (state !== argoStatus) console.log('[Argo] 状态:', state);
-        argoStatus = state;
-    },
-    onLog(line) {
-        argoLastLog = line;
-        console.log('[Argo]', line);
-    }
-});
+function createArgoSupervisorInstance() {
+    return createArgoSupervisor({
+        launch: launchArgo,
+        onState(state) {
+            if (state !== argoStatus) console.log('[Argo] 状态:', state);
+            argoStatus = state;
+        },
+        onLog(line) {
+            argoLastLog = line;
+            console.log('[Argo]', line);
+        }
+    });
+}
+let argoSupervisor = createArgoSupervisorInstance();
 
 function startArgoTunnel(token) {
     argoSupervisor.configure(normalizeArgoToken(token));
@@ -870,8 +874,10 @@ function saveUsers() {
         const tmp = USERS_FILE + '.tmp.' + Date.now();
         fs.writeFileSync(tmp, JSON.stringify(arr, null, 2), 'utf-8');
         fs.renameSync(tmp, USERS_FILE);
+        return true;
     } catch (e) {
         console.error('[Users] 保存 users.json 失败:', e.message);
+        return false;
     }
 }
 
@@ -1521,6 +1527,8 @@ function formatBytes(bytes) {
 // ==========================================
 // 10. Web 服务与 API
 // ==========================================
+const bridgeServers = [];
+const upgradeSockets = new Set();
 const server = http.createServer(async (req, res) => {
     const parsedUrl = url.parse(req.url, true);
     const pathname = parsedUrl.pathname;
@@ -1544,6 +1552,11 @@ const server = http.createServer(async (req, res) => {
         res.end(html);
     };
 
+    if (shuttingDown) {
+        if (!req.complete) req.resume();
+        return sendJson({ error: '核心正在重载或容器正在停止，请稍后重试' }, 503);
+    }
+
     // 读取 POST Body
     const readBody = (callback) => {
         let body = '';
@@ -1561,6 +1574,7 @@ const server = http.createServer(async (req, res) => {
         });
         req.on('end', () => {
             if (rejected || res.writableEnded) return;
+            if (shuttingDown) return sendJson({ error: '核心正在重载或容器正在停止，请稍后重试' }, 503);
             try {
                 callback(JSON.parse(body || '{}'));
             } catch (e) {
@@ -2294,11 +2308,14 @@ async function convertSubWithZeroTrust(user, target, rawNodes, settings, localEn
         if (!checkAdminAuth(req)) return sendJson({ error: '未授权访问' }, 401);
         if (pathname === '/admin/api/restart' && method === 'POST') {
             if (!isSameOriginRequest(req)) return sendJson({ error: '请求来源无效' }, 403);
-            sendJson({ success: true, message: '核心微服务正在安全自愈重启中，平台守护将即刻载入最新代码...' });
-            setTimeout(() => {
-                console.log('[Kernel] 🔄 管理员下发重启指令，进程即将退出由翼龙平台守护自动恢复...');
-                gracefulShutdown('admin restart');
-            }, 300);
+            if (!coreRestarter.supported) {
+                return sendJson({ error: '当前 Node 版本不支持容器内原位重启；服务未停止。' }, 503);
+            }
+            if (shuttingDown) return sendJson({ error: '服务正在停止或重启，请稍后复查。' }, 503);
+            if (!restartCoreInPlace()) {
+                return sendJson({ error: '无法保存用户数据或安全排程核心重启；服务未停止。' }, 503);
+            }
+            sendJson({ success: true, message: '核心将在当前容器内原位重新加载；现有连接会中断，后台会话需要重新登录。' });
             return;
         }
 
@@ -2697,6 +2714,8 @@ server.on('upgrade', (req, socket, head) => {
         ''
     ].join('\r\n');
 
+    upgradeSockets.add(socket);
+    socket.once('close', () => upgradeSockets.delete(socket));
     socket.write(respHeaders + '\r\n');
     handleVlessWebSocket(socket, head);
 });
@@ -5770,14 +5789,35 @@ function renderAdminDashboardPage() {
             }).join('');
         }
 
+        async function waitForCoreRestart(attempt = 0) {
+            if (attempt >= 30) {
+                showToast('尚未确认核心恢复；请检查容器面板，不要重复触发重启', 'error');
+                return;
+            }
+            try {
+                const res = await fetch('/admin/api/status', { credentials: 'same-origin', cache: 'no-store' });
+                if (res.ok || res.status === 401) {
+                    window.location.reload();
+                    return;
+                }
+            } catch (_) { /* Listener is temporarily closed during in-place exec. */ }
+            setTimeout(() => waitForCoreRestart(attempt + 1), 1000);
+        }
+
         async function restartCoreService() {
-            if (!await confirmAction('确定重启核心服务？当前连接会中断，面板守护程序将尝试重新拉起。')) return;
+            if (!await confirmAction('确定在当前容器内重载核心？现有连接会中断，后台需要重新登录。')) return;
             try {
                 const res = await fetch('/admin/api/restart', { method: 'POST' });
                 const d = await res.json();
-                showToast(d.message || '服务正在重启', 'success');
-            } catch (e) {}
-            setTimeout(function() { window.location.reload(); }, 1500);
+                if (!res.ok) {
+                    showToast(d.error || '核心重启请求失败，服务未停止', 'error');
+                    return;
+                }
+                showToast(d.message || '核心正在容器内重新加载', 'success');
+                setTimeout(() => waitForCoreRestart(), 1000);
+            } catch (e) {
+                showToast('重启请求状态未知，请检查容器状态，勿重复触发', 'error');
+            }
         }
 
         function openAdminModal(id) { document.getElementById(id).style.display = 'flex'; }
@@ -6035,49 +6075,136 @@ function renderAdminDashboardPage() {
 // ==========================================
 // 13. 启动 HTTP 监听
 // ==========================================
+function openListeners() {
+    if (server.listening) return;
+    server.listen(PORT, '0.0.0.0', () => {
+        // ⚡ 本地多端口桥接兼容引擎：
+        // 在容器本地额外激活 8001 和 8080 监听，完全复用主服务逻辑。
+        // 无论用户在 Cloudflare 零信任面板习惯性填写 8001、8080 还是翼龙端口，均可全自动 100% 秒通！
+        [8001, 8080].forEach(altPort => {
+            if (PORT !== altPort) {
+                try {
+                    const altServer = http.createServer((req, res) => server.emit('request', req, res));
+                    altServer.on('upgrade', (req, socket, head) => server.emit('upgrade', req, socket, head));
+                    altServer.listen(altPort, '127.0.0.1', () => {
+                        bridgeServers.push(altServer);
+                        console.log(`[Bridge] ⚡ 容器内部已激活 127.0.0.1:${altPort} 端口，完美兼容 Cloudflare 零信任设置！`);
+                    });
+                    altServer.on('error', () => {});
+                } catch (e) {}
+            }
+        });
+        console.log(`\n========================================================`);
+        console.log(`🚀 Kata-Tunnel 纯原生 Node.js VLESS 隧道核心已成功启动！`);
+        console.log(`📡 监听地址: http://0.0.0.0:${PORT}`);
+        console.log(`🌐 微测网风格前台: http://127.0.0.1:${PORT}/`);
+        console.log(`🛠️ Element UI 后台: http://127.0.0.1:${PORT}/admin`);
+        if (siteSettings.argoToken) {
+            startArgoTunnel(siteSettings.argoToken);
+        }
+        komariManager.autoStart();
+        console.log(`🛡️ 内存使用: ${formatBytes(process.memoryUsage().rss)} (规格 308MB)`);
+        console.log(`========================================================\n`);
+    });
+}
+
 if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
     console.error('[Startup] ⚠️ 未自动探测到面板分配端口，服务挂起等待端口配置；不监听假端口。');
 } else {
-server.listen(PORT, '0.0.0.0', () => {
-    // ⚡ 本地多端口桥接兼容引擎：
-    // 在容器本地额外激活 8001 和 8080 监听，完全复用主服务逻辑。
-    // 无论用户在 Cloudflare 零信任面板习惯性填写 8001、8080 还是翼龙端口，均可全自动 100% 秒通！
-    [8001, 8080].forEach(altPort => {
-        if (PORT !== altPort) {
-            try {
-                const altServer = http.createServer((req, res) => server.emit('request', req, res));
-                altServer.on('upgrade', (req, socket, head) => server.emit('upgrade', req, socket, head));
-                altServer.listen(altPort, '127.0.0.1', () => {
-                    console.log(`[Bridge] ⚡ 容器内部已激活 127.0.0.1:${altPort} 端口，完美兼容 Cloudflare 零信任设置！`);
-                });
-                altServer.on('error', () => {});
-            } catch (e) {}
-        }
-    });
-    console.log(`\n========================================================`);
-    console.log(`🚀 Kata-Tunnel 纯原生 Node.js VLESS 隧道核心已成功启动！`);
-    console.log(`📡 监听地址: http://0.0.0.0:${PORT}`);
-    console.log(`🌐 微测网风格前台: http://127.0.0.1:${PORT}/`);
-    console.log(`🛠️ Element UI 后台: http://127.0.0.1:${PORT}/admin`);
-    if (siteSettings.argoToken) {
-        startArgoTunnel(siteSettings.argoToken);
-    }
-    komariManager.autoStart();
-    console.log(`🛡️ 内存使用: ${formatBytes(process.memoryUsage().rss)} (规格 308MB)`);
-    console.log(`========================================================\n`);
-});
+    openListeners();
 }
 
+function recoverFromFailedRestart(error) {
+    console.error('[System] 原位核心重启失败，尝试在原进程中恢复服务:', error.message);
+    try {
+        shuttingDown = false;
+        runtimeClosed = false;
+        if (processExitTimer) {
+            clearTimeout(processExitTimer);
+            processExitTimer = null;
+        }
+        probeManager = createProbeManager({ directory: path.join(DATA_DIR, 'probe-private') });
+        komariManager = createKomariManager({ directory: path.join(DATA_DIR, 'probe-private'), runner: probeManager });
+        argoSupervisor = createArgoSupervisorInstance();
+        argoStatus = 'stopped';
+        argoLastLog = '';
+        bridgeServers.length = 0;
+        upgradeSockets.clear();
+        openListeners();
+        console.log('[System] 服务已在原进程中恢复，但运行的是重载前代码；请复查核心版本。');
+    } catch (recoveryError) {
+        console.error('[System] 恢复失败，容器主进程退出:', recoveryError.message);
+        process.exit(1);
+    }
+}
+
+const coreRestarter = createProcessRestarter({ runtime: process, onError: recoverFromFailedRestart });
 let shuttingDown = false;
-function gracefulShutdown(signal) {
-    if (shuttingDown) return;
+let runtimeClosed = false;
+let processExitTimer = null;
+
+function safelyRunShutdownStep(label, operation) {
+    try { operation(); }
+    catch (error) { console.error(`[System] ${label} 失败:`, error.message); }
+}
+
+function closeRuntimeResources(reason, { saveUserData = true } = {}) {
+    if (runtimeClosed) return;
+    runtimeClosed = true;
+    for (const uuid of Array.from(activeConnections.keys())) disconnectUser(uuid, reason);
+    if (saveUserData && !saveUsers()) console.error('[System] 用户数据未能确认保存，正在按容器停止流程关闭。');
+    safelyRunShutdownStep('停止 Cloudflare Tunnel', () => argoSupervisor.shutdown());
+    safelyRunShutdownStep('停止受管探针', () => probeManager.shutdown());
+    for (const socket of upgradeSockets) socket.destroy();
+    upgradeSockets.clear();
+    if (server.listening) safelyRunShutdownStep('关闭主 HTTP 服务', () => server.close());
+    if (typeof server.closeAllConnections === 'function') {
+        safelyRunShutdownStep('关闭 HTTP 连接', () => server.closeAllConnections());
+    }
+    for (const bridgeServer of bridgeServers) {
+        if (bridgeServer.listening) safelyRunShutdownStep('关闭本地桥接端口', () => bridgeServer.close());
+        if (typeof bridgeServer.closeAllConnections === 'function') {
+            safelyRunShutdownStep('关闭本地桥接 HTTP 连接', () => bridgeServer.closeAllConnections());
+        }
+    }
+}
+
+function restartCoreInPlace() {
+    if (shuttingDown || runtimeClosed || !coreRestarter.supported || coreRestarter.pending) return false;
+    if (!coreRestarter.schedule()) return false;
+    if (!saveUsers()) {
+        coreRestarter.cancel();
+        return false;
+    }
+
     shuttingDown = true;
-    console.log(`[System] 收到 ${signal}，正在关闭服务并保存用户数据...`);
-    saveUsers();
-    argoSupervisor.shutdown();
-    probeManager.shutdown();
-    server.close();
-    setTimeout(() => process.exit(0), 4500).unref();
+    for (const uuid of Array.from(activeConnections.keys())) disconnectUser(uuid, '核心原位重启');
+    if (!saveUsers()) {
+        shuttingDown = false;
+        coreRestarter.cancel();
+        return false;
+    }
+
+    console.log('[System] 管理员请求核心原位重启；用户数据已保存，等待子服务退出并保持翼龙主进程。');
+    setTimeout(() => {
+        if (!coreRestarter.pending) return;
+        closeRuntimeResources('核心原位重启', { saveUserData: false });
+    }, 300);
+    return true;
+}
+
+function gracefulShutdown(signal) {
+    const restartCancelled = coreRestarter.cancel();
+    if (!runtimeClosed) {
+        if (restartCancelled) {
+            console.log(`[System] 收到 ${signal}，取消核心原位重启并按容器停止流程退出...`);
+        } else {
+            console.log(`[System] 收到 ${signal}，正在关闭服务并保存用户数据...`);
+        }
+        shuttingDown = true;
+        closeRuntimeResources(signal);
+    }
+    if (!processExitTimer) processExitTimer = setTimeout(() => process.exit(0), 4500).unref();
 }
 process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));

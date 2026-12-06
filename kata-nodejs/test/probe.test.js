@@ -2,13 +2,14 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const { tmpdir } = require('node:os');
 const path = require('node:path');
 const { createProbeManager } = require('../src/probe-manager');
 const { handleProbeRequest } = require('../src/probe-routes');
 const { createRateLimiter } = require('../src/security');
 
 function fixture(t) {
-    const root = fs.mkdtempSync('/tmp/opencode/altare-probe-test-');
+    const root = fs.mkdtempSync(path.join(tmpdir(), 'kata-probe-test-'));
     const directory = path.join(root, 'private');
     const manager = createProbeManager({ directory, killGraceMs: 100 });
     t.after(async () => {
@@ -109,6 +110,21 @@ test('probe terminates excessive output without retaining raw content', async t 
     const state = await done(manager);
     assert.equal(state.run.state, 'output_limit');
     assert.doesNotMatch(JSON.stringify(state), /test-output/);
+});
+
+test('Komari output is limited per window, not by lifetime total; a flood still stops', async t => {
+    const { directory } = fixture(t);
+    const runner = createProbeManager({ directory, killGraceMs: 80, outputWindowMs: 25 });
+    t.after(async () => { runner.shutdown(); runner.forceCleanup(); await done(runner); });
+    runner.runExecutable('/bin/sh', ['-c', 'for i in 1 2 3; do head -c 500000 /dev/zero; sleep 0.12; done; exec sleep 20']);
+    const deadline = Date.now() + 3000;
+    while (runner.status().run.outputBytes < 1500000 && Date.now() < deadline) await new Promise(r => setTimeout(r, 20));
+    assert.equal(runner.status().run.outputBytes, 1500000);
+    assert.equal(runner.status().running, true);
+    assert.equal(runner.status().outputPolicy, 'suppressed');
+    runner.stop(); await done(runner);
+    runner.runExecutable('/bin/sh', ['-c', 'exec yes flood']);
+    assert.equal((await done(runner)).run.state, 'output_limit');
 });
 
 test('probe supports foreground long-running mode with explicit stop', async t => {
