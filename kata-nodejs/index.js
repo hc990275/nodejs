@@ -6072,6 +6072,36 @@ function renderAdminDashboardPage() {
 </html>`;
 }
 
+// 启动提示专用：返回用于展示的外网 IPv4，避免显示 0.0.0.0 / 127.0.0.1
+function resolveDisplayIp() {
+    return getEnv('SERVER_IP', '').trim() || detectedPublicIp || (net.isIP(siteSettings.subDomain) ? siteSettings.subDomain : '');
+}
+
+// 公网 IPv4 为异步探测，启动提示等待探测结果后再打印，避免仍显示回环地址
+function printStartupBanner(port) {
+    const emit = ip => {
+        console.log(`\n========================================================`);
+        console.log(`🚀 Kata-Tunnel 纯原生 Node.js VLESS 隧道核心已成功启动！`);
+        console.log(`📡 外网访问地址: http://${ip}:${port}`);
+        console.log(`🌐 微测网风格前台: http://${ip}:${port}/`);
+        console.log(`🛠️ Element UI 后台: http://${ip}:${port}/admin`);
+        console.log(`🛡️ 内存使用: ${formatBytes(process.memoryUsage().rss)} (规格 308MB)`);
+        console.log(`========================================================\n`);
+    };
+    const ip = resolveDisplayIp();
+    if (ip) { emit(ip); return; }
+    const start = Date.now();
+    const poll = () => {
+        const found = resolveDisplayIp();
+        if (found || Date.now() - start >= 6000) {
+            emit(found || '公网IP未就绪');
+            return;
+        }
+        setTimeout(poll, 100);
+    };
+    poll();
+}
+
 // ==========================================
 // 13. 启动 HTTP 监听
 // ==========================================
@@ -6088,23 +6118,17 @@ function openListeners() {
                     altServer.on('upgrade', (req, socket, head) => server.emit('upgrade', req, socket, head));
                     altServer.listen(altPort, '127.0.0.1', () => {
                         bridgeServers.push(altServer);
-                        console.log(`[Bridge] ⚡ 容器内部已激活 127.0.0.1:${altPort} 端口，完美兼容 Cloudflare 零信任设置！`);
+                        console.log(`[Bridge] ⚡ 容器内部兼容监听 ${altPort} 已激活（仅本地回环，供 Cloudflare 零信任回源使用）`);
                     });
                     altServer.on('error', () => {});
                 } catch (e) {}
             }
         });
-        console.log(`\n========================================================`);
-        console.log(`🚀 Kata-Tunnel 纯原生 Node.js VLESS 隧道核心已成功启动！`);
-        console.log(`📡 监听地址: http://0.0.0.0:${PORT}`);
-        console.log(`🌐 微测网风格前台: http://127.0.0.1:${PORT}/`);
-        console.log(`🛠️ Element UI 后台: http://127.0.0.1:${PORT}/admin`);
+        printStartupBanner(PORT);
         if (siteSettings.argoToken) {
             startArgoTunnel(siteSettings.argoToken);
         }
         komariManager.autoStart();
-        console.log(`🛡️ 内存使用: ${formatBytes(process.memoryUsage().rss)} (规格 308MB)`);
-        console.log(`========================================================\n`);
     });
 }
 
