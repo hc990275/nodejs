@@ -143,12 +143,22 @@ function createArgoSupervisor({ launch, onState, onLog, probe = connectorReady,
         else void reconcile();
     }
 
+    // 后台「打通隧道」按钮：Token 不变时也强制重建连接并重新探测。
+    function restart() {
+        if (closed || !token) return;
+        if (retryTimer !== undefined) cancel(retryTimer);
+        retryTimer = undefined;
+        delay = 3000;
+        if (current) retire(current, true);
+        else void reconcile();
+    }
+
     function shutdown() {
         configure('');
         closed = true;
     }
 
-    return { configure, shutdown };
+    return { configure, shutdown, restart };
 }
 
 module.exports = { createArgoSupervisor, effectiveToken };

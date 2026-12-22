@@ -10,6 +10,10 @@ function declaration(name) {
     const start = source.indexOf('function ' + name + '(');
     return source.slice(start, source.indexOf('\n}', start) + 2);
 }
+function asyncDeclaration(name) {
+    const start = source.indexOf('async function ' + name + '(');
+    return source.slice(start, source.indexOf('\n}', start) + 2);
+}
 test('rendered page scripts parse and initialize in their own page context', () => {
     for (const name of ['renderHomepage', 'renderAdminLoginPage', 'renderAdminDashboardPage']) {
         const callbacks = [];
@@ -138,4 +142,69 @@ test('first-run admin setup writes password without setup token and closes the g
     assert.equal(writes.length, 1);
     assert.equal(writes[0].ADMIN_PASSWORD, valid.password);
     assert.equal(writes[0].ADMIN_SETUP_TOKEN, '');
+});
+
+test('ARGO_TOKEN field extracts token from pasted cloudflared commands', () => {
+    const context = vm.createContext({});
+    vm.runInContext(declaration('normalizeArgoToken'), context);
+    const sample = 'eyJhbGciOiJub25lIn0.eyJhIjoiMTIzNDU2Nzg5MCJ9.signature-value-abcdefgh';
+    const inputs = [
+        sample,
+        `cloudflared.exe service install ${sample}`,
+        `brew install cloudflared && sudo cloudflared service install ${sample}`,
+        `sudo cloudflared service install ${sample}`,
+        `cloudflared tunnel run --token ${sample}`,
+        `# Add cloudflare gpg key\nsudo apt-get install cloudflared\nsudo cloudflared service install ${sample}`
+    ];
+    for (const input of inputs) {
+        assert.equal(vm.runInContext('normalizeArgoToken(' + JSON.stringify(input) + ')', context), sample);
+    }
+    assert.equal(vm.runInContext("normalizeArgoToken('brew install cloudflared && sudo apt-get update')", context), '');
+    assert.equal(vm.runInContext('normalizeArgoToken(null)', context), '');
+});
+
+test('existing cloudflared binary is reused without downloading', async () => {
+    const context = vm.createContext({
+        fs: {
+            constants: { S_IXUSR: 0o100 },
+            statSync: () => ({ isFile: () => true, size: 20 * 1024 * 1024, mode: 0o755 }),
+            chmodSync: () => { throw new Error('unexpected chmod'); }
+        },
+        autoFetchCloudflared: () => { throw new Error('unexpected download'); },
+        console: { log() {} }
+    });
+    vm.runInContext(asyncDeclaration('ensureCloudflared'), context);
+    await vm.runInContext("ensureCloudflared('/fake/cloudflared')", context);
+});
+
+test('missing or non-executable cloudflared is downloaded or repaired once', async () => {
+    let downloaded = 0;
+    const chmods = [];
+    const nonExec = vm.createContext({
+        fs: {
+            constants: { S_IXUSR: 0o100 },
+            statSync: () => ({ isFile: () => true, size: 20 * 1024 * 1024, mode: 0o644 }),
+            chmodSync: (path, mode) => chmods.push(mode)
+        },
+        autoFetchCloudflared: async () => { downloaded++; },
+        console: { log() {} }
+    });
+    vm.runInContext(asyncDeclaration('ensureCloudflared'), nonExec);
+    await vm.runInContext("ensureCloudflared('/fake/cloudflared')", nonExec);
+    assert.equal(downloaded, 0);
+    assert.deepEqual(chmods, [0o755]);
+
+    const missing = vm.createContext({
+        fs: {
+            constants: { S_IXUSR: 0o100 },
+            statSync: () => { throw new Error('ENOENT'); },
+            chmodSync: (path, mode) => chmods.push(mode)
+        },
+        autoFetchCloudflared: async () => { downloaded++; },
+        console: { log() {} }
+    });
+    vm.runInContext(asyncDeclaration('ensureCloudflared'), missing);
+    await vm.runInContext("ensureCloudflared('/fake/cloudflared')", missing);
+    assert.equal(downloaded, 1);
+    assert.deepEqual(chmods, [0o755, 0o755]);
 });

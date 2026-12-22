@@ -88,7 +88,7 @@ npm start         # 启动
 | `DEFAULT_TRAFFIC_GB` | 新注册用户默认流量（GB） |
 | `IP_REGISTER_COOLDOWN_SEC` | 同 IP 两次注册的间隔秒数 |
 | `IP_DAILY_REGISTER_LIMIT` | 同 IP 24 小时注册上限 |
-| `ARGO_TOKEN` | 可选，Cloudflare Tunnel Token，填了才会启动隧道进程 |
+| `ARGO_TOKEN` | 可选，Cloudflare Tunnel Token；后台可直接粘贴 `service install` / `tunnel run --token` 整段命令，自动提取 Token，填了才会启动隧道进程 |
 | `ARGO_DOMAIN` | 可选，隧道公开域名；未填隧道域名时订阅不会生成隧道节点 |
 | `ENABLE_ECH` | 是否启用 ECH，`true` / `false` |
 | `ECH_SNI` | ECH 查询用的 SNI 域名 |
@@ -96,13 +96,15 @@ npm start         # 启动
 | `CLIENT_FINGERPRINT` | TLS 客户端指纹（如 chrome） |
 | `SUBAPI` | 订阅转换后端，`local` 表示本地转换 |
 | `SUBCONFIG` | Clash 分流规则模板地址 |
-| `WETEST_API_URL` | 三网优选 API 地址，留空则不拉取 |
+| `WETEST_API_URL` | 三网优选 API 地址，留空则不拉取并提示「同步失败：尚未配置 WETEST_API_URL；保留当前节点池」，不影响隧道 |
 
 说明：
 
 - 后台"系统设置"里修改的配置会自动写回 `.env` 并热加载，无需重启。
 - 隧道 Token：未填时不启动隧道进程；在后台填入并保存后会自动拉起/重载隧道；只改 Token 才会重启隧道，Token 不变只改域名不会重启。
-- 域名只能手动填，程序无法从 Token 反推域名。
+- 后台「隧道穿透与系统变量」里的 Token 输入框支持粘贴 Cloudflare 面板给出的整段命令（`cloudflared service install ...`、`cloudflared tunnel run --token ...`、brew/apt/yum 安装命令等），系统自动提取 `eyJ` 开头的 Token 并落盘，不用手动挑出 Token。
+- cloudflared 启动时按需下载：先判定本机公网 IPv4 地区，中国大陆优先 ghproxy 镜像源，海外优先 GitHub 官方直连，另一侧作为兜底；本机已有合法程序则不会重复下载。
+- 「打通隧道」按钮会用当前 Token 建立连接并轮询连通状态，显示「已连通/未连通」；连通后若尚未设置 `ARGO_DOMAIN`，会弹出窗口提示填写域名（不填也可稍后在后台手动填）。域名只能手动填，程序无法从 Token 反推域名。
 - 订阅节点不写入固定 ALPN，保证 ECH 正常协商。
 
 ## 7. 管理后台与用户操作

@@ -142,6 +142,42 @@ function downloadFileWithRedirect(targetUrl, destPath, maxRedirects = 5) {
     });
 }
 
+// 根据本机公网 IPv4 所属地区决定 cloudflared 下载源优先级：中国大陆走镜像，海外走 GitHub 官方直连。
+let cachedDownloadRegion = null;
+async function fetchText(url, timeoutMs = 3000) {
+    return new Promise((resolve, reject) => {
+        const lib = url.startsWith('https') ? require('https') : require('http');
+        const req = lib.get(url, { signal: AbortSignal.timeout(timeoutMs) }, res => {
+            if (res.statusCode !== 200) { res.resume(); return reject(new Error('HTTP ' + res.statusCode)); }
+            let body = '';
+            res.setEncoding('utf8');
+            res.on('data', chunk => { body += chunk; if (body.length > 16384) res.destroy(); });
+            res.on('end', () => resolve(body));
+        });
+        req.on('error', reject);
+    });
+}
+
+async function cloudflaredDownloadSources(arch) {
+    const official = `https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${arch}`;
+    const mirror = `https://ghproxy.net/https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${arch}`;
+    let isChina = false;
+    if (panelCountry === 'cn') isChina = true;
+    else if (/中国|China/i.test(detectedGeo || '')) isChina = true;
+    else if (cachedDownloadRegion !== null) isChina = cachedDownloadRegion;
+    else {
+        try {
+            const info = JSON.parse(await fetchText('https://ipinfo.io/json'));
+            cachedDownloadRegion = String(info.country || '').toUpperCase() === 'CN';
+            isChina = cachedDownloadRegion;
+        } catch (_) {
+            isChina = false;
+        }
+    }
+    console.log(`[Argo] 🌏 下载源判定: ${isChina ? '中国大陆 → 优先镜像源' : '海外 → 优先 GitHub 官方直连'}`);
+    return isChina ? [mirror, official] : [official, mirror];
+}
+
 async function autoFetchCloudflared(destPath) {
     if (isArgoDownloading) return;
     isArgoDownloading = true;
@@ -150,10 +186,7 @@ async function autoFetchCloudflared(destPath) {
     const arch = process.arch === 'arm64' ? 'arm64' : 'amd64';
     console.log(`[Argo] 🌐 检测到新环境无 ./cloudflared，准备自动匹配 (linux-${arch}) 进行静默下载...`);
 
-    const downloadCandidates = [
-        `https://ghproxy.net/https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${arch}`,
-        `https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${arch}`
-    ];
+    const downloadCandidates = await cloudflaredDownloadSources(arch);
 
     const tmpFile = destPath + '.tmp.' + Date.now();
     let success = false;
@@ -200,15 +233,37 @@ async function autoFetchCloudflared(destPath) {
     }
 }
 
-const normalizeArgoToken = value => typeof value === 'string' ? value.trim() : '';
+// 兼容直接粘贴 Token，以及 Cloudflare 面板给出的整段 service install / tunnel run 命令。
+function normalizeArgoToken(value) {
+    if (typeof value !== 'string') return '';
+    const text = value.trim();
+    if (/^eyJ[A-Za-z0-9_.-]+$/.test(text)) return text;
+    const matched = /(?:service\s+install|--token)\s+(eyJ[A-Za-z0-9_.-]{20,})/i.exec(text)
+        || /(eyJ[A-Za-z0-9_.-]{20,})/.exec(text);
+    return matched ? matched[1] : '';
+}
+
+// 启动/重连时统一判断：已有合法二进制就跳过下载；只有缺失或明显损坏才下载。
+async function ensureCloudflared(binPath) {
+    try {
+        const stat = fs.statSync(binPath);
+        if (stat.isFile() && stat.size > 10 * 1024 * 1024) {
+            if (!(stat.mode & fs.constants.S_IXUSR)) {
+                fs.chmodSync(binPath, 0o755);
+                console.log('[Argo] ♻️ 本地已有 cloudflared，补上可执行权限后复用，无需下载');
+            } else {
+                console.log('[Argo] ♻️ 本地已有合法 cloudflared，跳过下载');
+            }
+            return;
+        }
+    } catch (_) { /* 不存在或无法读取：按缺失处理 */ }
+    await autoFetchCloudflared(binPath);
+    try { fs.chmodSync(binPath, 0o755); } catch (_) {}
+}
 
 async function launchArgo(token, stillWanted) {
-    let binPath = path.join(BASE_DIR, 'cloudflared');
-    let needsDownload = true;
-    try {
-        needsDownload = fs.statSync(binPath).size <= 10 * 1024 * 1024;
-    } catch (_) { /* Look for an installed binary or download it. */ }
-    if (needsDownload) await autoFetchCloudflared(binPath);
+    const binPath = path.join(BASE_DIR, 'cloudflared');
+    await ensureCloudflared(binPath);
     if (!stillWanted()) return null;
     fs.accessSync(binPath, fs.constants.X_OK);
     const env = { ...process.env, TUNNEL_TOKEN: token, TUNNEL_GRACE_PERIOD: '3s' };
@@ -238,6 +293,11 @@ let argoSupervisor = createArgoSupervisorInstance();
 
 function startArgoTunnel(token) {
     argoSupervisor.configure(normalizeArgoToken(token));
+}
+
+// Token 未变化时也强制重建连接，供后台「打通隧道」按钮使用。
+function reconnectArgoTunnel() {
+    argoSupervisor.restart();
 }
 
 // 优先读取 .env
@@ -2445,6 +2505,31 @@ async function convertSubWithZeroTrust(user, target, rawNodes, settings, localEn
 
                 saveSettings();
                 sendJson({ success: true, message: '系统参数与隧道配置已成功落盘热生效！', settings: publicSettings() });
+            });
+            return;
+        }
+
+        // 后台「打通隧道」：可粘贴 Token 或整段安装命令，落盘后立即建立连接。
+        if (pathname === '/admin/api/argo/connect' && method === 'POST') {
+            if (!isSameOriginRequest(req)) return sendJson({ error: '请求来源无效' }, 403);
+            readBody(data => {
+                const raw = typeof data.argoToken === 'string' ? data.argoToken : '';
+                const token = normalizeArgoToken(raw);
+                if (token) {
+                    try {
+                        updateEnvFile({ ARGO_TOKEN: token });
+                    } catch (_) {
+                        return sendJson({ error: 'Token 写入 .env 失败，请检查写入权限' }, 500);
+                    }
+                    siteSettings.argoToken = token;
+                    startArgoTunnel(token);
+                    console.log('[Argo] 后台触发隧道连接，Token 已更新');
+                } else if (!siteSettings.argoToken) {
+                    return sendJson({ error: '请先填写有效的 Tunnel Token 或整段安装命令' }, 400);
+                } else {
+                    reconnectArgoTunnel();
+                }
+                sendJson({ success: true, status: argoStatus, message: '隧道启动指令已提交，正在检测连通' });
             });
             return;
         }
@@ -4949,13 +5034,38 @@ function renderAdminDashboardPage() {
                     </div>
                     <div class="form-row">
                         <label>Cloudflare Argo 隧道 Token (ARGO_TOKEN)</label>
-                        <textarea id="cfg_argoToken" rows="3" placeholder="在此粘贴 Cloudflare 零信任面板 (Zero Trust) 生成的 Tunnel Token (以 eyJh 开头)" style="font-family:Consolas, monospace; font-size:12px;"></textarea>
-                        <span style="font-size:11px; color:#64748b; margin-top:4px; display:block;">保存后自动落盘到 settings.json 与 .env 文件。</span>
+                        <textarea id="cfg_argoToken" rows="3" placeholder="粘贴 Tunnel Token，或整段 service install / tunnel run 命令（自动提取 eyJ 开头的 Token）" style="font-family:Consolas, monospace; font-size:12px;"></textarea>
+                        <span style="font-size:11px; color:#64748b; margin-top:4px; display:block;">支持粘贴 Cloudflare 面板给出的整段安装命令，系统自动提取 Token 并落盘到 .env；留空则保持已配置的值。</span>
                     </div>
                     <div class="form-row" style="margin-bottom:0;">
                         <label>Argo 隧道穿透主域名 (ARGO_DOMAIN)</label>
                         <input type="text" id="cfg_argoDomain" placeholder="例如: tunnel.yourdomain.com" />
                         <span style="font-size:11px; color:#64748b; margin-top:4px; display:block;">填入为此隧道映射的 Public Hostname，系统将自动生成 443 端口直连订阅！</span>
+                    </div>
+                    <div style="display:flex; align-items:center; gap:12px; margin-top:14px; flex-wrap:wrap;">
+                        <button type="button" id="btnTestArgo" class="btn btn-success" onclick="testArgoTunnel()">🔌 打通隧道</button>
+                        <span id="argoStatusText" style="font-size:13px; color:#475569;">隧道状态：未启动</span>
+                        <span id="argoStatusLog" style="font-size:11px; color:#94a3b8; max-width:100%; overflow-wrap:anywhere;"></span>
+                    </div>
+                </div>
+
+                <div class="modal-mask" id="argoDomainModal" style="display:none;">
+                    <div class="modal-card" style="max-width:460px;">
+                        <div class="modal-title-bar">
+                            <h3>✅ 隧道已打通，请绑定域名</h3>
+                            <span style="cursor:pointer; color:#94a3b8;" onclick="closeArgoDomainModal()">✕</span>
+                        </div>
+                        <div style="padding:20px;">
+                            <div style="font-size:13px; color:#475569; line-height:1.6; margin-bottom:16px;">隧道已连通。请填写为此隧道配置的 Public Hostname，系统将自动生成 443 端口直连订阅节点。</div>
+                            <div class="form-row">
+                                <label>Argo 隧道穿透主域名 (ARGO_DOMAIN)</label>
+                                <input type="text" id="argoDomainInput" placeholder="例如 tunnel.yourdomain.com" />
+                            </div>
+                            <div style="display:flex; gap:10px; justify-content:flex-end; margin-top:16px;">
+                                <button type="button" class="btn" onclick="closeArgoDomainModal()">稍后</button>
+                                <button type="button" class="btn btn-primary" onclick="saveArgoDomainFromModal()">保存域名</button>
+                            </div>
+                        </div>
                     </div>
                 </div>
 
@@ -5470,12 +5580,91 @@ function renderAdminDashboardPage() {
             else if (probePoll) { clearInterval(probePoll); probePoll = null; }
         }
 
+        const ARGO_STATE_LABEL = {
+            stopped: '未启动', starting: '启动中', downloading: '下载 cloudflared 中',
+            reconnecting: '重连中', connected: '✅ 已连通'
+        };
+
+        function openArgoDomainModal() {
+            const modal = document.getElementById('argoDomainModal');
+            if (!modal) return;
+            modal.style.display = 'flex';
+            const input = document.getElementById('argoDomainInput');
+            input.value = (currentSettings && currentSettings.argoDomain) || '';
+            input.focus();
+        }
+        function closeArgoDomainModal() {
+            const modal = document.getElementById('argoDomainModal');
+            if (modal) modal.style.display = 'none';
+        }
+
+        async function saveArgoDomainFromModal() {
+            const domain = document.getElementById('argoDomainInput').value.trim();
+            if (!domain) { showToast('请先填写域名', 'error'); return; }
+            try {
+                const res = await fetch('/admin/api/settings', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ argoDomain: domain })
+                });
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.error || '保存失败');
+                closeArgoDomainModal();
+                showToast('域名已保存，订阅节点已更新', 'success');
+                fetchStatus();
+            } catch (e) {
+                showToast('保存失败：' + e.message, 'error');
+            }
+        }
+
+        async function testArgoTunnel() {
+            const raw = document.getElementById('cfg_argoToken').value.trim();
+            const btn = document.getElementById('btnTestArgo');
+            if (btn) { btn.disabled = true; btn.innerText = '正在打通...'; }
+            try {
+                const res = await fetch('/admin/api/argo/connect', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ argoToken: raw })
+                });
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.error || '启动失败');
+                showToast('隧道启动指令已提交，正在检测连通...', 'success');
+                let waited = 0;
+                const timer = setInterval(async () => {
+                    try {
+                        const status = await (await fetch('/admin/api/status')).json();
+                        const text = document.getElementById('argoStatusText');
+                        const log = document.getElementById('argoStatusLog');
+                        if (text) text.innerText = '隧道状态：' + (ARGO_STATE_LABEL[status.argoStatus] || status.argoStatus || '未知');
+                        if (log) log.innerText = status.argoLastLog || '';
+                        if (status.argoStatus === 'connected') {
+                            clearInterval(timer);
+                            showToast('隧道已打通', 'success');
+                            if (!status.settings || !status.settings.argoDomain) openArgoDomainModal();
+                            fetchStatus();
+                        } else if (waited >= 30000) {
+                            clearInterval(timer);
+                            showToast('隧道未连通，请检查 Token 与网络', 'error');
+                        }
+                    } catch (_) { /* 轮询失败继续重试 */ }
+                    waited += 1000;
+                }, 1000);
+            } catch (e) {
+                showToast('打通失败：' + e.message, 'error');
+            } finally {
+                if (btn) { btn.disabled = false; btn.innerText = '🔌 打通隧道'; }
+            }
+        }
+
         async function fetchStatus() {
             try {
                 const res = await fetch('/admin/api/status');
                 const data = await res.json();
                 if (res.ok) {
                     currentSettings = data.settings || {};
+                    const argoText = document.getElementById('argoStatusText');
+                    const argoLog = document.getElementById('argoStatusLog');
+                    if (argoText) argoText.innerText = '隧道状态：' + (ARGO_STATE_LABEL[data.argoStatus] || data.argoStatus || '未知');
+                    if (argoLog) argoLog.innerText = data.argoLastLog || '';
                     document.getElementById('kpi_rss').innerText = data.memoryRss || '--';
                     document.getElementById('kpi_conns').innerText = data.onlineConnections || '0';
                     document.getElementById('stat_memRss').innerText = data.memoryRss;
@@ -5515,7 +5704,7 @@ function renderAdminDashboardPage() {
                     document.getElementById('cfg_echDns').value = currentSettings.echDns || 'https://dns.alidns.com/dns-query';
                     document.getElementById('cfg_clientFingerprint').value = currentSettings.clientFingerprint || 'chrome';
                     document.getElementById('cfg_argoToken').value = '';
-                    document.getElementById('cfg_argoToken').placeholder = currentSettings.argoTokenConfigured ? '已配置；留空保持不变，输入新值可轮换' : '尚未配置；粘贴 Tunnel Token';
+                    document.getElementById('cfg_argoToken').placeholder = currentSettings.argoTokenConfigured ? '已配置；留空保持不变，可粘贴 Token 或整段安装命令轮换' : '尚未配置；粘贴 Tunnel Token 或整段安装命令';
                     document.getElementById('cfg_argoDomain').value = currentSettings.argoDomain || '';
 
                     document.getElementById('cfg_autoSyncWetest').checked = currentSettings.autoSyncWetest !== false;
