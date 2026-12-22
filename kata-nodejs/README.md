@@ -1,6 +1,10 @@
 # Kata-Tunnel（kata-nodejs）使用说明
 
-**启动入口文件：`nodejs-main/kata-nodejs/index.js`**（clone 整个仓库后从仓库根目录启动时的路径）。
+**启动入口文件**（clone 整个仓库后从仓库根目录启动时的路径；面板「启动文件」栏填这个。点击代码块右上角按钮可复制）：
+
+```text
+nodejs-main/kata-nodejs/index.js
+```
 
 ## 1. 本地启动
 
@@ -14,7 +18,11 @@ npm test          # 可选：回归测试
 npm start         # 启动
 ```
 
-从仓库根目录直接启动：`node --max-old-space-size=96 nodejs-main/kata-nodejs/index.js`
+从仓库根目录直接启动（可点击复制）：
+
+```sh
+node --max-old-space-size=96 nodejs-main/kata-nodejs/index.js
+```
 
 访问：首页 `http://服务器地址:端口/`；管理后台 `http://服务器地址:端口/admin`。服务监听 `0.0.0.0`，本地测试请通过防火墙或隔离环境限制访问。
 
@@ -23,7 +31,19 @@ npm start         # 启动
 1. 新建 Node.js 运行环境服务器，记下面板分配的业务端口（与 SFTP 端口不同）。
 2. 通过 SFTP 连接容器（根目录通常是 `/home/container`），上传 `index.js`、`package.json`、整个 `src/`；首次部署把 `.env.example` 复制为 `.env` 并填写配置。不要上传 `test/`，也不要只传 `index.js`（缺 `src/` 会启动失败）。
 3. 面板注入 `SERVER_PORT` 时，`.env` 中 `SERVER_PORT`、`PORT` 留空，程序自动探测端口；手动部署才显式填写。
-4. 启动命令：只上传子目录时 `node --max-old-space-size=96 /home/container/index.js`；clone 整个仓库时 `node --max-old-space-size=96 /home/container/nodejs-main/kata-nodejs/index.js`。
+4. 启动命令（点击代码块右上角按钮复制）：
+
+   只上传子目录时：
+
+   ```sh
+   node --max-old-space-size=96 /home/container/index.js
+   ```
+
+   clone 整个仓库时：
+
+   ```sh
+   node --max-old-space-size=96 /home/container/nodejs-main/kata-nodejs/index.js
+   ```
 5. 点击启动，打开首页与 `/admin`，观察约两分钟确认稳定，不要只看面板 Running。公网建议走 HTTPS 反代或 Cloudflare Tunnel。
 
 ## 3. 首次设置管理员密码
