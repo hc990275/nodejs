@@ -208,3 +208,48 @@ test('missing or non-executable cloudflared is downloaded or repaired once', asy
     assert.equal(downloaded, 1);
     assert.deepEqual(chmods, [0o755, 0o755]);
 });
+
+test('first env write initializes from .env.example template', () => {
+    const template = '# template header\nSERVER_PORT=\nADMIN_PASSWORD=\nSUB_DOMAIN=example.com\n';
+    let written = '';
+    const context = vm.createContext({
+        ENV_FILE: '/fake/.env',
+        ENV_EXAMPLE_FILE: '/fake/.env.example',
+        fs: {
+            existsSync: p => p === '/fake/.env.example',
+            readFileSync: () => template,
+            writeFileSync: (p, content) => { written = content; },
+            renameSync: () => {}
+        },
+        Date: { now: () => 123 },
+        console: { log() {} }
+    });
+    vm.runInContext(declaration('updateEnvFile'), context);
+    vm.runInContext("updateEnvFile({ ADMIN_PASSWORD: 'new-pass-2026' })", context);
+    assert.match(written, /SERVER_PORT=/);
+    assert.match(written, /SUB_DOMAIN=example\.com/);
+    assert.match(written, /ADMIN_PASSWORD=new-pass-2026/);
+    assert.doesNotMatch(written, /ADMIN_PASSWORD=\n/);
+});
+
+test('existing .env is updated in place without template values', () => {
+    const existing = 'ADMIN_PASSWORD=old-pass\nSERVER_PORT=12345\n';
+    let written = '';
+    const context = vm.createContext({
+        ENV_FILE: '/fake/.env',
+        ENV_EXAMPLE_FILE: '/fake/.env.example',
+        fs: {
+            existsSync: p => p === '/fake/.env',
+            readFileSync: () => existing,
+            writeFileSync: (p, content) => { written = content; },
+            renameSync: () => {}
+        },
+        Date: { now: () => 456 },
+        console: { log() {} }
+    });
+    vm.runInContext(declaration('updateEnvFile'), context);
+    vm.runInContext("updateEnvFile({ ADMIN_PASSWORD: 'new-pass-2026' })", context);
+    assert.match(written, /ADMIN_PASSWORD=new-pass-2026/);
+    assert.match(written, /SERVER_PORT=12345/);
+    assert.doesNotMatch(written, /SUB_DOMAIN=example\.com/);
+});

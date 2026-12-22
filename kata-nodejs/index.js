@@ -37,6 +37,7 @@ const { createWsBinaryFrame: createSafeWsBinaryFrame, WsFrameDecoder: SafeWsFram
 const BASE_DIR = __dirname;
 const DATA_DIR = path.join(BASE_DIR, 'data');
 const ENV_FILE = path.join(BASE_DIR, '.env');
+const ENV_EXAMPLE_FILE = path.join(BASE_DIR, '.env.example');
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
 const USERS_FILE = path.join(DATA_DIR, 'users.json');
 let probeManager = createProbeManager({ directory: path.join(DATA_DIR, 'probe-private') });
@@ -70,6 +71,10 @@ function updateEnvFile(updates) {
     let lines = [];
     if (fs.existsSync(ENV_FILE)) {
         lines = fs.readFileSync(ENV_FILE, 'utf-8').split(/\r?\n/);
+    } else if (fs.existsSync(ENV_EXAMPLE_FILE)) {
+        // 首次写入（例如后台首次设置管理员密码）：先从示例模板复制一份，再覆盖本次键
+        lines = fs.readFileSync(ENV_EXAMPLE_FILE, 'utf-8').split(/\r?\n/);
+        console.log('[Env] 未发现 .env，已从 .env.example 模板初始化');
     }
     const updatedKeys = new Set();
     const newLines = lines.map(line => {
