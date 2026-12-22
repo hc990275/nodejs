@@ -31,9 +31,15 @@ test('rendered page scripts parse and initialize in their own page context', () 
         assert.match(html, /<title>🇲🇳蒙古·25206 · Kata/);
         if (name === 'renderAdminLoginPage') {
             assert.doesNotMatch(html, /id="setupToken"/);
+            assert.doesNotMatch(html, /class="setup-backdrop"/);
             const setup = vm.runInContext('renderAdminLoginPage(true)', context);
-            assert.match(setup, /id="setupToken"/);
-            assert.match(setup, /首次设置管理员密码/);
+            assert.match(setup, /class="setup-backdrop"/);
+            assert.match(setup, /role="dialog"/);
+            assert.match(setup, /aria-modal="true"/);
+            assert.match(setup, /首次使用 · 设置管理员密码/);
+            assert.doesNotMatch(setup, /id="setupToken"/);
+            assert.doesNotMatch(setup, /初始化口令/);
+            assert.doesNotMatch(setup, /closeModal|取消/);
         }
         for (const script of html.matchAll(/<script>([\s\S]*?)<\/script>/g)) {
             vm.runInContext(script[1], context);
@@ -89,11 +95,10 @@ test('panel region code resolves to a localized country label', () => {
     assert.equal(vm.runInContext("countryLabel('invalid')", context), '');
 });
 
-test('first-run admin setup requires the initialization token and a successful write', () => {
+test('first-run admin setup writes password without setup token and closes the gate', () => {
     const start = source.indexOf("    if (pathname === '/admin/api/setup-password'");
     const end = source.indexOf("    if (pathname === '/admin/logout'", start);
     const route = new vm.Script('(function () {' + source.slice(start, end) + '})()');
-    const initializationToken = 'test-only-initialization-token';
     const replies = [];
     const pendingBodies = [];
     const writes = [];
@@ -101,7 +106,7 @@ test('first-run admin setup requires the initialization token and a successful w
     const context = vm.createContext({
         pathname: '/admin/api/setup-password', method: 'POST', req: {},
         ENV_FILE: '.env', process: { env: {} }, crypto: require('node:crypto'),
-        parseEnvFile: () => ({ ADMIN_SETUP_TOKEN: initializationToken }),
+        parseEnvFile: () => ({ ADMIN_SETUP_TOKEN: 'configured-but-not-required' }),
         isSameOriginRequest: () => true, getClientIp: () => 'local-test',
         passwordSetupRequired: true, ADMIN_PASSWORD: '', adminSessions: new Map(),
         adminLoginLimiter: { blocked: () => false, fail() {}, clear() {} },
@@ -113,25 +118,24 @@ test('first-run admin setup requires the initialization token and a successful w
         },
         cookieOptions: () => '', res: { setHeader() {} }, console: { log() {} }
     });
-    const body = { setupToken: initializationToken, password: 'test-password-2026', confirm: 'test-password-2026' };
+    const valid = { password: 'test-password-2026', confirm: 'test-password-2026' };
     const submit = data => {
         route.runInContext(context);
         pendingBodies.shift()(data);
         return replies.at(-1).status;
     };
-    assert.equal(submit({ password: body.password, confirm: body.confirm }), 403);
-    assert.equal(submit({ ...body, password: 'short', confirm: 'short' }), 400);
-    assert.equal(submit(body), 500);
+    assert.equal(submit({ password: 'short', confirm: 'short' }), 400);
+    assert.equal(submit({ ...valid, confirm: 'different' }), 400);
+    assert.equal(submit(valid), 500);
     assert.equal(context.passwordSetupRequired, true);
     assert.equal(context.adminSessions.size, 0);
     failWrite = false;
+    assert.equal(submit(valid), 200);
     route.runInContext(context);
-    assert.equal(submit(body), 200);
-    pendingBodies.shift()(body);
     assert.equal(replies.at(-1).status, 409);
     assert.equal(context.passwordSetupRequired, false);
     assert.equal(context.adminSessions.size, 1);
     assert.equal(writes.length, 1);
-    assert.equal(writes[0].ADMIN_PASSWORD, body.password);
+    assert.equal(writes[0].ADMIN_PASSWORD, valid.password);
     assert.equal(writes[0].ADMIN_SETUP_TOKEN, '');
 });

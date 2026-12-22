@@ -27,6 +27,8 @@ kata-nodejs/
 
 注意：`src/` 全部模块必须一起上传，只传 `index.js` 会因为缺少依赖而启动失败。
 
+**启动入口文件路径**：如果你是直接 `git clone` 整个仓库（而不是只上传 `kata-nodejs/` 子目录），隧道核心的入口文件是 **`kata-nodejs/index.js`**，相对仓库根目录即 **`/kata-nodejs/index.js`**。面板或进程管理器填写「启动文件」时要写这个完整路径；仓库根目录下的 `index.js` 不是本服务的入口。配置和数据仍读写 `kata-nodejs/.env` 与 `kata-nodejs/data/`（按入口文件所在目录定位，与启动命令的工作目录无关）。
+
 ## 2. 环境要求
 
 - Node.js 20 或更高版本（推荐 24）
@@ -45,6 +47,8 @@ npm test          # 运行当前完整回归测试
 npm start         # 启动
 ```
 
+若从仓库根目录直接启动（已 clone 整个仓库）：`node --max-old-space-size=96 kata-nodejs/index.js`，效果等同于进入 `kata-nodejs/` 后执行 `npm start`。
+
 启动后访问：
 
 - 首页：`http://服务器地址:端口/`
@@ -58,7 +62,7 @@ npm start         # 启动
 2. 用面板 Settings 里给出的 SFTP 主机、端口、用户名、密码连接。SFTP 根目录通常对应 `/home/container`。
 3. 上传这些文件到容器根目录：`index.js`、`package.json`、整个 `src/` 目录。首次部署把 `.env.example` 复制为 `.env` 并填写配置。不要上传整个父目录，也不要上传 `test/`。
 4. 端口：面板注入 `SERVER_PORT` 时，`.env` 里的 `SERVER_PORT`、`PORT` 留空即可；程序会自动探测面板端口（进程环境变量 → `/proc` → 命令行 → 模糊匹配）。手动部署才需要显式填写。不再有固定默认端口，探测不到端口时服务挂起等待。
-5. 启动命令填写：`node --max-old-space-size=96 /home/container/index.js`（或在项目根目录用 `npm start`）。
+5. 启动命令填写：只上传子目录时是 `node --max-old-space-size=96 /home/container/index.js`（或在 `kata-nodejs/` 目录用 `npm start`）；如果 git clone 的是整个仓库，入口路径改为 `node --max-old-space-size=96 /home/container/kata-nodejs/index.js`。
 6. 点击启动，查看控制台是否出现核心启动标记，然后打开首页与 `/admin`。观察约两分钟确认稳定，不要只看面板 Running。
 7. 公网建议通过自己的 HTTPS 反代或 Cloudflare Tunnel 访问。
 
@@ -67,7 +71,7 @@ npm start         # 启动
 两种任选其一：
 
 - 已在 `.env` 或运行环境预置 `ADMIN_PASSWORD` 时，使用现有密码从 HTTPS 后台登录。
-- 首次部署可将 `ADMIN_PASSWORD` 留空或省略。在 `.env` 填入 `ADMIN_SETUP_TOKEN`，使用 `openssl rand -hex 24` 生成随机口令。如果反代改写回源的 `Host`，请先把对外域名填入 `SUB_DOMAIN` 或 `ARGO_DOMAIN`。通过 HTTPS 打开 `/admin`，输入初始化口令并设置 10 至 256 位的管理员密码。保存成功后密码写入 `.env`，文件中的初始化口令清空，首次设置入口关闭。
+- 首次部署将 `ADMIN_PASSWORD` 留空或省略，**不需要初始化口令**。通过 HTTPS 打开 `/admin`，页面会强制弹出「首次使用 · 设置管理员密码」窗口（无关闭/取消入口）；设置 10 至 256 位管理员密码并确认后才能进入，**未设置前无法访问管理后台**。保存成功后密码写入 `.env` 并自动进入后台，首次设置入口关闭。如果反代改写回源的 `Host`，请先把对外域名填入 `SUB_DOMAIN` 或 `ARGO_DOMAIN`。该入口不校验部署者身份，部署后请由管理员本人尽快完成首次设置，避免他人抢先设置密码。旧版模板/配置里的 `ADMIN_SETUP_TOKEN` 已不再使用，可忽略。
 
 ## 6. 配置项说明（.env）
 

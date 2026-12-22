@@ -2248,22 +2248,14 @@ async function convertSubWithZeroTrust(user, target, rawNodes, settings, localEn
         return;
     }
 
-    // 仅部署者可以完成首次设置。落盘成功后才启用登录，避免并发请求覆盖密码。
+    // 首次进入强制设置：无需初始化口令；落盘成功后才启用登录，未设置前管理接口一律拒绝。
     if (pathname === '/admin/api/setup-password' && method === 'POST') {
         if (!isSameOriginRequest(req)) return sendJson({ error: '请求来源无效' }, 403);
         if (!passwordSetupRequired) return sendJson({ error: '管理员密码已设置，无需重复设置' }, 409);
         readBody(data => {
             if (!passwordSetupRequired) return sendJson({ error: '管理员密码已设置，无需重复设置' }, 409);
-            const expected = (process.env.ADMIN_SETUP_TOKEN || parseEnvFile(ENV_FILE).ADMIN_SETUP_TOKEN || '').trim();
-            if (expected.length < 20) return sendJson({ error: '请先在部署配置中设置至少 20 位的随机初始化口令' }, 503);
             const rateKey = `admin-setup:${getClientIp(req) || 'unknown'}`;
             if (adminLoginLimiter.blocked(rateKey)) return sendJson({ error: '尝试次数过多，请稍后再试' }, 429);
-            const supplied = typeof data?.setupToken === 'string' ? data.setupToken.trim() : '';
-            const digest = value => crypto.createHash('sha256').update(value).digest();
-            if (!crypto.timingSafeEqual(digest(supplied), digest(expected))) {
-                adminLoginLimiter.fail(rateKey);
-                return sendJson({ error: '初始化口令无效' }, 403);
-            }
             const pwd = typeof data.password === 'string' ? data.password.trim() : '';
             const confirm = typeof data?.confirm === 'string' ? data.confirm.trim() : '';
             if (pwd.length < 10 || pwd.length > 256 || /[\r\n\0]/.test(pwd)) {
@@ -3805,9 +3797,82 @@ function renderAdminLoginPage(setupMode = false) {
             border-top: 1px solid #f1f5f9;
             padding-top: 16px;
         }
+        body.setup-locked { background: #0f172a; }
+        .setup-backdrop {
+            position: fixed;
+            inset: 0;
+            background: rgba(15, 23, 42, 0.62);
+            backdrop-filter: blur(4px);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 20px;
+            z-index: 9999;
+        }
+        .setup-modal {
+            background: #ffffff;
+            border: 1px solid #e2e8f0;
+            border-radius: 14px;
+            width: 100%;
+            max-width: 430px;
+            padding: 30px 28px;
+            box-shadow: 0 24px 60px -12px rgba(15, 23, 42, 0.45);
+        }
+        .setup-modal-head { text-align: center; margin-bottom: 14px; }
+        .setup-modal-badge {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 46px;
+            height: 46px;
+            border-radius: 10px;
+            background: #eff6ff;
+            color: #2563eb;
+            font-size: 24px;
+            border: 1px solid #dbeafe;
+            margin-bottom: 10px;
+        }
+        .setup-modal h3 { font-size: 17px; font-weight: 700; color: #0f172a; }
+        .setup-modal-tip {
+            background: #eff6ff;
+            border: 1px solid #dbeafe;
+            color: #1e40af;
+            font-size: 13px;
+            line-height: 1.6;
+            padding: 10px 12px;
+            border-radius: 6px;
+            margin-bottom: 18px;
+        }
+        @media (max-width: 480px) {
+            .setup-modal { padding: 24px 20px; }
+        }
     </style>
 </head>
-<body>
+<body${setupMode ? ' class="setup-locked"' : ''}>
+    ${setupMode ? `
+    <div class="setup-backdrop" role="dialog" aria-modal="true" aria-labelledby="setupTitle">
+        <div class="setup-modal">
+            <div class="setup-modal-head">
+                <div class="setup-modal-badge">🔐</div>
+                <h3 id="setupTitle">首次使用 · 设置管理员密码</h3>
+            </div>
+            <div class="setup-modal-tip">管理后台当前没有密码。请先设置管理员密码后才能进入；未设置前无法访问管理后台。</div>
+            <div id="errMsg" class="error-alert"></div>
+            <form id="adminLoginForm" onsubmit="event.preventDefault(); doSetupPassword();">
+                <div class="form-group">
+                    <label class="form-label" for="pwd">设置管理员密码（10–256 位）</label>
+                    <input type="password" id="pwd" class="input-control" placeholder="设置管理员密码" autocomplete="new-password" minlength="10" maxlength="256" required autofocus />
+                </div>
+                <div class="form-group">
+                    <label class="form-label" for="pwd2">确认管理员密码</label>
+                    <input type="password" id="pwd2" class="input-control" placeholder="再次输入密码" autocomplete="new-password" required />
+                </div>
+                <button type="submit" id="btnSubmit" class="submit-btn">设置密码并进入</button>
+            </form>
+            <div class="card-footer"><span>密码会写入部署配置并立即生效；设置成功后自动进入后台。请由管理员本人完成首次设置。</span></div>
+        </div>
+    </div>
+    ` : `
     <div class="login-box">
         <div class="brand-header">
             <div class="brand-badge">🛡️</div>
@@ -3817,24 +3882,6 @@ function renderAdminLoginPage(setupMode = false) {
 
         <div id="errMsg" class="error-alert"></div>
 
-        ${setupMode ? `
-        <form id="adminLoginForm" onsubmit="event.preventDefault(); doSetupPassword();">
-            <div class="form-group">
-                <label class="form-label" for="setupToken">初始化口令</label>
-                <input type="password" id="setupToken" class="input-control" autocomplete="off" required />
-            </div>
-            <div class="form-group">
-                <label class="form-label" for="pwd">首次设置管理员密码</label>
-                <input type="password" id="pwd" class="input-control" placeholder="设置管理员密码" autocomplete="new-password" minlength="10" maxlength="256" required />
-            </div>
-            <div class="form-group">
-                <label class="form-label" for="pwd2">确认管理员密码</label>
-                <input type="password" id="pwd2" class="input-control" placeholder="再次输入密码" autocomplete="new-password" />
-            </div>
-            <button type="submit" id="btnSubmit" class="submit-btn">设置密码并进入</button>
-        </form>
-        <div class="card-footer"><span>输入部署时配置的初始化口令。设置成功后即可进入后台。</span></div>
-        ` : `
         <form id="adminLoginForm" onsubmit="event.preventDefault(); doAdminLogin();">
             <div class="form-group">
                 <label class="form-label" for="pwd">管理员认证密钥 (ADMIN_PASSWORD)</label>
@@ -3843,8 +3890,8 @@ function renderAdminLoginPage(setupMode = false) {
             <button type="submit" id="btnSubmit" class="submit-btn">登 录 控 制 台</button>
         </form>
         <div class="card-footer"><span>翼龙面板单端口专享 · 敲击回车直接登录</span></div>
-        `}
     </div>
+    `}
 
     <script>
         const SETUP_MODE = ${setupMode};
@@ -3853,7 +3900,6 @@ function renderAdminLoginPage(setupMode = false) {
             const p2 = document.getElementById('pwd2');
             const errDiv = document.getElementById('errMsg');
             const btn = document.getElementById('btnSubmit');
-            const setupToken = document.getElementById('setupToken').value.trim();
             const pwd = p.value.trim(), confirm = p2.value.trim();
             if (!pwd) {
                 errDiv.style.display = 'flex'; errDiv.innerText = '⚠️ 请输入密码'; p.focus(); return;
@@ -3866,7 +3912,7 @@ function renderAdminLoginPage(setupMode = false) {
                 const res = await fetch('/admin/api/setup-password', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ setupToken, password: pwd, confirm })
+                    body: JSON.stringify({ password: pwd, confirm })
                 });
                 const data = await res.json();
                 if (res.ok) { location.href = '/admin'; }
