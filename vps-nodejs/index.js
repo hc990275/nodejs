@@ -249,6 +249,7 @@ function parseUuidFromBuffer(buf, offset = 1) {
 const BASE_DIR = __dirname;
 const DATA_DIR = path.join(BASE_DIR, 'data');
 const ENV_FILE = path.join(BASE_DIR, '.env');
+const ENV_EXAMPLE_FILE = path.join(BASE_DIR, '.env.example');
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
 const USERS_FILE = path.join(DATA_DIR, 'users.json');
 
@@ -280,6 +281,10 @@ function updateEnvFile(updates) {
     let lines = [];
     if (fs.existsSync(ENV_FILE)) {
         lines = fs.readFileSync(ENV_FILE, 'utf-8').split(/\r?\n/);
+    } else if (fs.existsSync(ENV_EXAMPLE_FILE)) {
+        // 首次写入（如首次设置管理员密码）：从 env 模板初始化，再覆盖本次键并写入默认值
+        lines = fs.readFileSync(ENV_EXAMPLE_FILE, 'utf-8').split(/\r?\n/);
+        console.log('[Env] 未发现 .env，已从 ' + path.basename(ENV_EXAMPLE_FILE) + ' 模板初始化');
     }
     const updatedKeys = new Set();
     const newLines = lines.map(line => {
@@ -644,42 +649,79 @@ function getServerGeoTitle() {
     return '海外节点';
 }
 
-async function autoDetectServerGeo() {
-    try {
-        const httpLib = require('http');
-        // 🚀 lang=zh-CN 直接请求官方原生中文地理数据，实现全自动探测，杜绝在代码里硬编码字典
-        const req = httpLib.get('http://ip-api.com/json/?lang=zh-CN&fields=status,country,countryCode,city,query,isp', { timeout: 6000 }, (res) => {
-            let data = '';
-            res.on('data', chunk => data += chunk);
-            res.on('end', () => {
-                try {
-                    const json = JSON.parse(data);
-                    if (json.status === 'success' && json.query) {
-                        serverGeo.ip = json.query;
-                        serverGeo.countryCode = json.countryCode || '';
-                        serverGeo.flag = getFlagEmoji(serverGeo.countryCode);
-                        // 优先使用 API 原生返回的中文国家名，其次使用 Node.js 原生 Intl.DisplayNames 兜底
-                        serverGeo.country = json.country || getRegionChineseName(serverGeo.countryCode) || '海外';
-                        // 台湾特殊处理：ip-api 的 zh-CN 对 TW 返回繁体「中華民國」、国旗 🇹🇼，
-                        // 统一规范为「中国台湾」+ 五星红旗 🇨🇳（与线上台湾鸡保持一致）
-                        if (serverGeo.countryCode === 'TW') {
-                            serverGeo.country = '中国台湾';
-                            serverGeo.flag = '🇨🇳';
+// 常见城市中文映射（ipinfo 只给英文城市名，补中文便于显示具体地区）
+const CITY_ZH = {
+    'Karlsruhe': '卡尔斯鲁厄', 'Frankfurt': '法兰克福', 'Frankfurt am Main': '法兰克福',
+    'Berlin': '柏林', 'Munich': '慕尼黑', 'München': '慕尼黑', 'Hamburg': '汉堡',
+    'Düsseldorf': '杜塞尔多夫', 'Singapore': '新加坡', 'Tokyo': '东京', 'Osaka': '大阪',
+    'Seoul': '首尔', 'New York': '纽约', 'Los Angeles': '洛杉矶', 'Phoenix': '凤凰城',
+    'San Jose': '圣何塞', 'London': '伦敦', 'Paris': '巴黎', 'Mumbai': '孟买',
+    'Hong Kong': '中国香港', 'Taipei': '中国台湾'
+};
+
+function applyServerGeo(payload, label) {
+    const ip = payload.query || payload.ip || '';
+    const code = payload.countryCode || payload.country_code || payload.country || '';
+    const cc = /^[A-Za-z]{2}$/.test(code) ? code.toUpperCase() : '';
+    const countryZh = payload.country && !/^[A-Za-z]{2}$/.test(payload.country)
+        ? payload.country : (getRegionChineseName(cc) || '');
+    if (!ip || !countryZh) return false;
+    serverGeo.ip = ip;
+    serverGeo.countryCode = cc;
+    serverGeo.flag = getFlagEmoji(cc);
+    serverGeo.country = countryZh;
+    if (cc === 'TW') { serverGeo.country = '中国台湾'; serverGeo.flag = '🇨🇳'; }
+    const rawCity = payload.city || '';
+    serverGeo.city = CITY_ZH[rawCity] || rawCity;
+    serverGeo.isp = payload.isp || payload.org || '';
+    console.log(`[GeoIP] 🌐 自动探测服务器公网身份 (${label}): ${serverGeo.flag} ${serverGeo.country}·${serverGeo.city || '-'} (IP: ${serverGeo.ip})`);
+    if (!siteSettings.subDomain || isPlaceholderDomain(siteSettings.subDomain)) {
+        siteSettings.subDomain = serverGeo.ip;
+        console.log(`[GeoIP] ⚡ 自动应用公网 IP 为节点直连地址: ${serverGeo.ip}`);
+    }
+    return true;
+}
+
+function fetchGeoOnce(url, label, timeoutMs = 6000) {
+    return new Promise(resolve => {
+        let done = false;
+        const finish = ok => { if (!done) { done = true; resolve(ok); } };
+        let client;
+        try {
+            const lib = url.startsWith('https:') ? require('https') : require('http');
+            const req = lib.get(url, { timeout: timeoutMs }, res => {
+                let data = '';
+                res.on('data', chunk => {
+                    data += chunk;
+                    if (data.length > 65536) req.destroy();
+                });
+                res.on('end', () => {
+                    try {
+                        const json = JSON.parse(data);
+                        if (json.status === 'success' || json.success === true || json.ip) {
+                            finish(applyServerGeo(json, label));
+                            return;
                         }
-                        serverGeo.city = json.city || '';
-                        serverGeo.isp = json.isp || '';
-                        console.log(`[GeoIP] 🌐 自动探测服务器公网身份: ${serverGeo.flag} ${serverGeo.country}·${serverGeo.city} (IP: ${serverGeo.ip})`);
-                        if (!siteSettings.subDomain || isPlaceholderDomain(siteSettings.subDomain)) {
-                            siteSettings.subDomain = serverGeo.ip;
-                            console.log(`[GeoIP] ⚡ 自动应用公网 IP 为节点直连地址: ${serverGeo.ip}`);
-                        }
-                    }
-                } catch (e) {}
+                    } catch (_) {}
+                    finish(false);
+                });
             });
-        });
-        req.on('error', () => {});
-        req.on('timeout', () => req.destroy());
-    } catch (e) {}
+            req.on('error', () => finish(false));
+            req.on('timeout', () => { req.destroy(); finish(false); });
+        } catch (_) { finish(false); }
+    });
+}
+
+async function autoDetectServerGeo() {
+    // 优先 HTTPS（共享主机常封 80 出站），按序回退，全部失败才显示「海外节点」
+    const sources = [
+        ['http://ip-api.com/json/?lang=zh-CN&fields=status,country,countryCode,city,query,isp', 'ip-api'],
+        ['https://ipinfo.io/json', 'ipinfo-https'],
+        ['https://ipwho.is/', 'ipwho-https']
+    ];
+    for (const [url, label] of sources) {
+        if (await fetchGeoOnce(url, label)) return;
+    }
 }
 
 // 占位符域名识别与有效 Host 提取引擎
@@ -1708,8 +1750,8 @@ function handleVlessWebSocket(clientSocket, head) {
                 clientSocket.write(createWsBinaryFrame(vlessResp));
 
                 // 🚀 建立出站 TCP 连接 (利用 64 线程 Libuv 极速原生并发解析，消除兼容性隐患)
-                targetSocket = net.createConnection({ 
-                    host: header.address, 
+                targetSocket = net.createConnection({
+                    host: header.address,
                     port: header.port
                 }, () => {
                     targetConnected = true;
@@ -1782,9 +1824,9 @@ function handleVlessWebSocket(clientSocket, head) {
                     if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
                     clientSocket.destroy();
                 });
-                targetSocket.on('close', () => { 
+                targetSocket.on('close', () => {
                     if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
-                    clientSocket.destroy(); 
+                    clientSocket.destroy();
                 });
             } else {
                 refreshIdleTimer();
@@ -1832,13 +1874,13 @@ function handleVlessWebSocket(clientSocket, head) {
         refreshIdleTimer();
         decoder.push(chunk);
     });
-    clientSocket.on('error', () => { 
+    clientSocket.on('error', () => {
         if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
-        if (targetSocket) targetSocket.destroy(); 
+        if (targetSocket) targetSocket.destroy();
     });
-    clientSocket.on('close', () => { 
+    clientSocket.on('close', () => {
         if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
-        if (targetSocket) targetSocket.destroy(); 
+        if (targetSocket) targetSocket.destroy();
     });
 
     if (head && head.length > 0) {
@@ -2099,12 +2141,15 @@ function checkAdminAuth(req) {
 // ==========================================
 const server = http.createServer(async (req, res) => {
     const parsedUrl = url.parse(req.url, true);
-    const pathname = parsedUrl.pathname;
+    // 兼容反向代理（如 LXI/Apache）对路径做百分号编码（如 '-' → '%2d'）或补尾斜杠的情况
+    let decodedPath = parsedUrl.pathname;
+    try { decodedPath = decodeURIComponent(decodedPath); } catch (_) {}
+    const pathname = decodedPath.length > 1 ? decodedPath.replace(/\/+$/, '') : decodedPath;
     const method = req.method;
 
     // 通用 JSON 辅助
     const sendJson = (data, code = 200) => {
-        res.writeHead(code, { 
+        res.writeHead(code, {
             'Content-Type': 'application/json; charset=utf-8',
             'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0',
             'Pragma': 'no-cache',
@@ -2150,7 +2195,7 @@ const server = http.createServer(async (req, res) => {
         });
     };
 
-    
+
 // ========================================================
 // 8.1 全能订阅转换与零信任安全脱敏引擎 (Universal Converter SOP)
 // ========================================================
@@ -2722,8 +2767,8 @@ async function convertSubWithZeroTrust(user, target, rawNodes, settings, localEn
             const earliestTime = recentRegistrations[0];
             const unlockTime = earliestTime + 24 * 3600 * 1000;
             const remainHours = Math.max(1, Math.ceil((unlockTime - now) / (3600 * 1000)));
-            return sendJson({ 
-                error: `防薅保护：同一 IP 24 小时内最多仅允许注册 ${dailyLimit} 个账号，您今日配额已用尽（预计 ${remainHours} 小时后恢复）` 
+            return sendJson({
+                error: `防薅保护：同一 IP 24 小时内最多仅允许注册 ${dailyLimit} 个账号，您今日配额已用尽（预计 ${remainHours} 小时后恢复）`
             }, 429);
         }
 
@@ -2733,8 +2778,8 @@ async function convertSubWithZeroTrust(user, target, rawNodes, settings, localEn
             const cooldownMs = cooldownSec * 1000;
             if (now - lastRegTime < cooldownMs) {
                 const remainSec = Math.ceil((cooldownMs - (now - lastRegTime)) / 1000);
-                return sendJson({ 
-                    error: `防薅保护：同一 IP 需间隔 ${cooldownSec} 秒才能再次注册，请等待 ${remainSec} 秒后再试` 
+                return sendJson({
+                    error: `防薅保护：同一 IP 需间隔 ${cooldownSec} 秒才能再次注册，请等待 ${remainSec} 秒后再试`
                 }, 429);
             }
         }
@@ -2830,22 +2875,14 @@ async function convertSubWithZeroTrust(user, target, rawNodes, settings, localEn
         return;
     }
 
-    // 仅部署者可以完成首次设置。落盘成功后才启用登录，避免并发请求覆盖密码。
+    // 首次进入强制设置：无需初始化口令；落盘成功后才启用登录，未设置前管理接口一律拒绝。
     if (pathname === '/admin/api/setup-password' && method === 'POST') {
         if (!isSameOriginRequest(req)) return sendJson({ error: '请求来源无效' }, 403);
         if (!passwordSetupRequired) return sendJson({ error: '管理员密码已设置，无需重复设置' }, 409);
         readBody(data => {
             if (!passwordSetupRequired) return sendJson({ error: '管理员密码已设置，无需重复设置' }, 409);
-            const expected = (process.env.ADMIN_SETUP_TOKEN || parseEnvFile(ENV_FILE).ADMIN_SETUP_TOKEN || '').trim();
-            if (expected.length < 20) return sendJson({ error: '请先在部署配置中设置至少 20 位的随机初始化口令' }, 503);
             const rateKey = `admin-setup:${getClientIp(req) || 'unknown'}`;
             if (adminLoginLimiter.blocked(rateKey)) return sendJson({ error: '尝试次数过多，请稍后再试' }, 429);
-            const supplied = typeof data?.setupToken === 'string' ? data.setupToken.trim() : '';
-            const digest = value => crypto.createHash('sha256').update(value).digest();
-            if (!crypto.timingSafeEqual(digest(supplied), digest(expected))) {
-                adminLoginLimiter.fail(rateKey);
-                return sendJson({ error: '初始化口令无效' }, 403);
-            }
             const pwd = typeof data.password === 'string' ? data.password.trim() : '';
             const confirm = typeof data?.confirm === 'string' ? data.confirm.trim() : '';
             if (pwd.length < 10 || pwd.length > 256 || /[\r\n\0]/.test(pwd)) {
@@ -3808,7 +3845,7 @@ function renderHomepage(currentUser) {
             color: var(--text-muted);
             margin-top: 30px;
         }
-    
+
         /* 移动端深度自适应适配 (iPhone / Android / 平板) */
         @media (max-width: 768px) {
             .container { padding: 12px 10px 30px; }
@@ -4479,9 +4516,60 @@ function renderAdminLoginPage(setupMode = false) {
             border-top: 1px solid #f1f5f9;
             padding-top: 16px;
         }
+        body.setup-locked { background: #0f172a; }
+        .setup-backdrop {
+            position: fixed; inset: 0;
+            background: rgba(15, 23, 42, 0.62);
+            backdrop-filter: blur(4px);
+            display: flex; align-items: center; justify-content: center;
+            padding: 20px; z-index: 9999;
+        }
+        .setup-modal {
+            background: #ffffff; border: 1px solid #e2e8f0; border-radius: 14px;
+            width: 100%; max-width: 430px; padding: 30px 28px;
+            box-shadow: 0 24px 60px -12px rgba(15, 23, 42, 0.45);
+        }
+        .setup-modal-head { text-align: center; margin-bottom: 14px; }
+        .setup-modal-badge {
+            display: inline-flex; align-items: center; justify-content: center;
+            width: 46px; height: 46px; border-radius: 10px;
+            background: #eff6ff; color: #2563eb; font-size: 24px;
+            border: 1px solid #dbeafe; margin-bottom: 10px;
+        }
+        .setup-modal h3 { font-size: 17px; font-weight: 700; color: #0f172a; }
+        .setup-modal-tip {
+            background: #eff6ff; border: 1px solid #dbeafe; color: #1e40af;
+            font-size: 13px; line-height: 1.6; padding: 10px 12px;
+            border-radius: 6px; margin-bottom: 18px;
+        }
+        @media (max-width: 480px) { .setup-modal { padding: 24px 20px; } }
     </style>
 </head>
-<body>
+<body${setupMode ? ' class="setup-locked"' : ''}>
+    ${setupMode ? `
+    <div class="setup-backdrop" role="dialog" aria-modal="true" aria-labelledby="setupTitle">
+        <div class="setup-modal">
+            <div class="setup-modal-head">
+                <div class="setup-modal-badge">🔐</div>
+                <h3 id="setupTitle">首次使用 · 设置管理员密码</h3>
+            </div>
+            <div class="setup-modal-tip">管理后台当前没有密码。请先设置管理员密码后才能进入；未设置前无法访问管理后台。</div>
+            <div id="errMsg" class="error-alert"></div>
+            <form id="adminLoginForm" onsubmit="event.preventDefault(); doSetupPassword();">
+                <div class="form-group">
+                    <label class="form-label" for="pwd">设置管理员密码（10–256 位）</label>
+                    <input type="password" id="pwd" class="input-control" placeholder="设置管理员密码" autocomplete="new-password" minlength="10" maxlength="256" required autofocus />
+                </div>
+                <div class="form-group">
+                    <label class="form-label" for="pwd2">确认管理员密码</label>
+                    <input type="password" id="pwd2" class="input-control" placeholder="再次输入密码" autocomplete="new-password" required />
+                </div>
+                <button type="submit" id="btnSubmit" class="submit-btn">设置密码并进入</button>
+            </form>
+            <div class="card-footer"><span>密码会写入部署配置并立即生效；设置成功后自动进入后台。请由管理员本人完成首次设置。</span></div>
+        </div>
+    </div>
+    ` : `
     <div class="login-box">
         <div class="brand-header">
             <div class="brand-badge">🛡️</div>
@@ -4491,24 +4579,6 @@ function renderAdminLoginPage(setupMode = false) {
 
         <div id="errMsg" class="error-alert"></div>
 
-        ${setupMode ? `
-        <form id="adminLoginForm" onsubmit="event.preventDefault(); doSetupPassword();">
-            <div class="form-group">
-                <label class="form-label" for="setupToken">初始化口令</label>
-                <input type="password" id="setupToken" class="input-control" autocomplete="off" required />
-            </div>
-            <div class="form-group">
-                <label class="form-label" for="pwd">首次设置管理员密码</label>
-                <input type="password" id="pwd" class="input-control" placeholder="设置管理员密码" autocomplete="new-password" minlength="10" maxlength="256" required />
-            </div>
-            <div class="form-group">
-                <label class="form-label" for="pwd2">确认管理员密码</label>
-                <input type="password" id="pwd2" class="input-control" placeholder="再次输入密码" autocomplete="new-password" />
-            </div>
-            <button type="submit" id="btnSubmit" class="submit-btn">设置密码并进入</button>
-        </form>
-        <div class="card-footer"><span>输入部署时配置的初始化口令。设置成功后即可进入后台。</span></div>
-        ` : `
         <form id="adminLoginForm" onsubmit="event.preventDefault(); doAdminLogin();">
             <div class="form-group">
                 <label class="form-label" for="pwd">管理员认证密钥 (ADMIN_PASSWORD)</label>
@@ -4517,8 +4587,8 @@ function renderAdminLoginPage(setupMode = false) {
             <button type="submit" id="btnSubmit" class="submit-btn">登 录 控 制 台</button>
         </form>
         <div class="card-footer"><span>翼龙面板单端口专享 · 敲击回车直接登录</span></div>
-        `}
     </div>
+    `}
 
     <script>
         const SETUP_MODE = ${setupMode};
@@ -4527,7 +4597,6 @@ function renderAdminLoginPage(setupMode = false) {
             const p2 = document.getElementById('pwd2');
             const errDiv = document.getElementById('errMsg');
             const btn = document.getElementById('btnSubmit');
-            const setupToken = document.getElementById('setupToken').value.trim();
             const pwd = p.value.trim(), confirm = p2.value.trim();
             if (!pwd) {
                 errDiv.style.display = 'flex'; errDiv.innerText = '⚠️ 请输入密码'; p.focus(); return;
@@ -4540,7 +4609,7 @@ function renderAdminLoginPage(setupMode = false) {
                 const res = await fetch('/admin/api/setup-password', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ setupToken, password: pwd, confirm })
+                    body: JSON.stringify({ password: pwd, confirm })
                 });
                 const data = await res.json();
                 if (res.ok) { location.href = '/admin'; }
@@ -5158,7 +5227,7 @@ function renderAdminDashboardPage() {
             font-size: 12px;
             width: 160px;
         }
-    
+
         /* 移动端深度自适应适配 (Element Plus Pro 移动端规范) */
         @media (max-width: 768px) {
             body {
@@ -6747,7 +6816,7 @@ function renderAdminDashboardPage() {
             var token = cleanArgoToken(rawToken);
             var domain = cleanArgoDomain(document.getElementById('cfg_argoDomain').value);
             document.getElementById('cfg_argoDomain').value = domain;
-            
+
             if (action === 'start' && !token && !currentSettings.argoTokenConfigured) {
                 return alert('请先在上方输入框粘贴 Cloudflare 零信任面板生成的 Token！');
             }
